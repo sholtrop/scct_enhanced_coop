@@ -303,7 +303,7 @@ mod tests {
     fn test_cli_dev_flag_defaults_false_and_parses() {
         let default_args = Args::try_parse_from(["scct_coop_enhancer"]).unwrap();
         assert!(!default_args.dev);
-        assert!(!default_args.resync);
+        assert!(default_args.resync);
         assert!(!default_args.bypass_checksum_disconnect);
 
         let dev_args = Args::try_parse_from(["scct_coop_enhancer", "--dev"]).unwrap();

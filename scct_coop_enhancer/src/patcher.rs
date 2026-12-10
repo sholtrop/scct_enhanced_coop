@@ -1878,14 +1878,17 @@ impl ModFlags {
         });
 
         let loose_rot = find_child_ci(&system_dir, "MapRotation.ini");
-        let loose_map_rotation_ini = loose_rot.is_file()
-            && std::fs::read(&loose_rot)
+        let loose_map_rotation_ini = if loose_rot.is_file() {
+            std::fs::read(&loose_rot)
                 .map(|b| {
                     String::from_utf8_lossy(&b)
                         .to_ascii_lowercase()
                         .contains("01_lighthouse_coop")
                 })
-                .unwrap_or(false);
+                .unwrap_or(false)
+        } else {
+            prev.is_some_and(|p| p.loose_map_rotation_ini)
+        };
 
         let data_dir = find_child_ci(game_root, "Data");
         let maps_dir = find_child_ci(&data_dir, "Maps");

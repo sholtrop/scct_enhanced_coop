@@ -612,21 +612,17 @@ impl PatcherApp {
         });
     }
 
-    /// Refreshes `applied_flags` from disk; in non-dev mode, keeps `patch_flags` pinned to the default preset.
+    /// Refreshes `applied_flags` from disk; resets `patch_flags` to `ModFlags::default()`
+    /// (`standard_coop()`) on root selection in both `--dev` and normal mode so `--dev`
+    /// always starts with the exact same default ON/OFF list as non-`--dev` mode.
     fn update_flags_from_disk(
         &mut self,
         root: &Path,
         fallback_applied: Option<crate::patcher::ModFlags>,
-        reset_to_default_if_undetected: bool,
+        reset_to_default: bool,
     ) {
         let detected = crate::patcher::ModFlags::detect_from_disk(root, Some(&self.patch_flags));
-        if self.dev_mode {
-            if let Some(d) = detected {
-                self.patch_flags = d;
-            } else if reset_to_default_if_undetected {
-                self.patch_flags = crate::patcher::ModFlags::default();
-            }
-        } else {
+        if !self.dev_mode || reset_to_default {
             self.patch_flags = crate::patcher::ModFlags::default();
         }
         self.applied_flags = detected.or(fallback_applied);
@@ -979,38 +975,47 @@ impl PatcherApp {
         });
 
         ui.add_space(4.0);
-        for (g_idx, group) in crate::patcher::FlagGroup::ALL.iter().copied().enumerate() {
-            let group_descs: Vec<&crate::patcher::FlagDescriptor> = crate::patcher::FLAG_DESCRIPTORS
-                .iter()
-                .filter(|d| d.group == group)
-                .collect();
-            let on_count = group_descs
-                .iter()
-                .filter(|d| (d.get)(&self.patch_flags))
-                .count();
-            let header_title = format!("{} ({}/{})", group.label(), on_count, group_descs.len());
-            egui::CollapsingHeader::new(RichText::new(header_title).size(11.5).strong())
-                .id_salt(format!("flag_group_{}", g_idx))
-                .default_open(g_idx == 0 || g_idx == 2 || g_idx == 4)
-                .show(ui, |ui| {
-                    for d in &group_descs {
-                        let label_text = if d.requires_heavy_rebuild {
-                            RichText::new(format!("{} [UMD/UPK]", d.label))
-                                .size(11.0)
-                                .color(Color32::from_rgb(225, 210, 160))
-                        } else {
-                            RichText::new(d.label).size(11.0)
-                        };
-                        let mut val = (d.get)(&self.patch_flags);
-                        if ui.checkbox(&mut val, label_text).on_hover_text(d.tooltip).changed() {
-                            *(d.get_mut)(&mut self.patch_flags) = val;
-                            if d.short_name == "quicksave_persist" {
-                                qs_toggled = true;
+        let max_scroll_h = (ui.available_height() - 120.0).clamp(140.0, 420.0);
+        ScrollArea::vertical()
+            .id_salt("mod_feature_flags_scroll")
+            .max_height(max_scroll_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (g_idx, group) in crate::patcher::FlagGroup::ALL.iter().copied().enumerate() {
+                    let group_descs: Vec<&crate::patcher::FlagDescriptor> =
+                        crate::patcher::FLAG_DESCRIPTORS
+                            .iter()
+                            .filter(|d| d.group == group)
+                            .collect();
+                    let on_count = group_descs
+                        .iter()
+                        .filter(|d| (d.get)(&self.patch_flags))
+                        .count();
+                    let header_title =
+                        format!("{} ({}/{})", group.label(), on_count, group_descs.len());
+                    egui::CollapsingHeader::new(RichText::new(header_title).size(11.5).strong())
+                        .id_salt(format!("flag_group_{}", g_idx))
+                        .default_open(g_idx == 0 || g_idx == 2 || g_idx == 4)
+                        .show(ui, |ui| {
+                            for d in &group_descs {
+                                let label_text = if d.requires_heavy_rebuild {
+                                    RichText::new(format!("{} [UMD/UPK]", d.label))
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(225, 210, 160))
+                                } else {
+                                    RichText::new(d.label).size(11.0)
+                                };
+                                let mut val = (d.get)(&self.patch_flags);
+                                if ui.checkbox(&mut val, label_text).on_hover_text(d.tooltip).changed() {
+                                    *(d.get_mut)(&mut self.patch_flags) = val;
+                                    if d.short_name == "quicksave_persist" {
+                                        qs_toggled = true;
+                                    }
+                                }
                             }
-                        }
-                    }
-                });
-        }
+                        });
+                }
+            });
 
         if qs_toggled {
             self.sync_quicksave_worker();
@@ -2751,7 +2756,7 @@ impl eframe::App for PatcherApp {
 
             if self.dev_mode {
                 // =================================================================
-                // Mod Feature & Debug Flags (28 Toggles across 6 Groups)
+                // Mod Feature & Debug Flags (33 Toggles across 6 Groups)
                 // =================================================================
                 let debug_frame = egui::Frame::group(ui.style())
                     .fill(Color32::from_rgb(20, 24, 30))
@@ -3451,5 +3456,37 @@ mod tests {
             set.insert(4001);
         }
         assert_eq!(app.active_pids_sorted(), vec![4001, 9002]);
+    }
+
+    #[test]
+    fn dev_mode_defaults_match_non_dev_standard_preset_even_when_disk_is_stale() {
+        let dir = make_fake_root("dev_parity", true);
+        let sys = dir.join("System");
+        // Dummy vanilla MZ triggers detect_from_disk() -> Some(all_disabled) because .bak exists.
+        std::fs::write(sys.join("splintercell3.exe.bak"), b"MZ").unwrap();
+
+        let dev_app = PatcherApp::init_state(Some(dir.clone()), None, true, true, false);
+        let std_app = PatcherApp::init_state(Some(dir.clone()), None, true, false, false);
+
+        assert_eq!(dev_app.patch_flags, crate::patcher::ModFlags::standard_coop());
+        assert_eq!(dev_app.patch_flags, std_app.patch_flags);
+        assert_eq!(dev_app.auto_resync, std_app.auto_resync);
+        // Disk only had dummy vanilla MZ (0/33 patched), so dev mode reports pending changes vs standard_coop
+        assert_ne!(dev_app.applied_flags, Some(dev_app.patch_flags));
+
+        // Applying custom flags in dev mode preserves selected flags instead of snapping back
+        let mut custom_dev = PatcherApp::init_state(Some(dir.clone()), None, true, true, false);
+        custom_dev.patch_flags = crate::patcher::ModFlags::all_disabled();
+        custom_dev.update_flags_from_disk(&dir, Some(custom_dev.patch_flags), false);
+        assert_eq!(
+            custom_dev.patch_flags,
+            crate::patcher::ModFlags::all_disabled()
+        );
+        assert_eq!(custom_dev.applied_flags, Some(custom_dev.patch_flags));
+
+        drop(dev_app);
+        drop(std_app);
+        drop(custom_dev);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
