@@ -709,6 +709,246 @@ pub fn revert_coop_aizone_enable_bytes(data: &mut [u8]) -> bool {
     revert_byte_sites(data, COOP_AIZONE_ENABLE_SITES)
 }
 
+/// Controller rumble (ported from Enhanced SCCT, see `coop_rumble.rs`).
+/// `IsInRumbleMode` (`0x10BBCC00`) `xor al, al` -> `mov al, 1`, so player controllers run
+/// `ERumble.Update`; the launcher then routes `UWindowsViewport::UpdateRumble` to XInput.
+pub const COOP_RUMBLE_ORIG: &[u8] = &[
+    0x33, 0xC0, 0x83, 0xC4, 0x30, 0xC2, 0x0C, 0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0x32, 0xC0, 0xC3,
+];
+pub const COOP_RUMBLE_PATCHED: &[u8] = &[
+    0x33, 0xC0, 0x83, 0xC4, 0x30, 0xC2, 0x0C, 0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xB0, 0x01, 0xC3,
+];
+const COOP_RUMBLE_SITES: &[BytePatchSite] = &[(
+    "IsInRumbleMode return false (0x10BBCC00)",
+    COOP_RUMBLE_ORIG,
+    COOP_RUMBLE_PATCHED,
+)];
+
+pub fn is_coop_rumble_patched(data: &[u8]) -> bool {
+    are_byte_sites_patched(data, COOP_RUMBLE_SITES)
+}
+
+pub fn patch_coop_rumble_bytes(data: &mut [u8]) -> Result<usize> {
+    patch_byte_sites(data, COOP_RUMBLE_SITES, "controller rumble mode")
+}
+
+pub fn revert_coop_rumble_bytes(data: &mut [u8]) -> bool {
+    revert_byte_sites(data, COOP_RUMBLE_SITES)
+}
+
+/// Optional: whistle in co-op. Two `Echelon.u` sites (see `coop_gamepad_whistle_bytes.rs`):
+/// `EPlayerController.Whistle` (co-op skips the `IsPlaying` gate, which asks each peer's own
+/// audio) and `DumpEchelonControlState` (gamepad rules and a face-free co-op whistle body).
+/// Single-player still runs `ProcessWhistle()` unchanged.
+fn whistle_sites() -> [(&'static [u8], &'static [u8], &'static [u8]); 2] {
+    use crate::coop_gamepad_whistle_bytes as b;
+    [
+        (&b::WHISTLE_ORIG, &b::WHISTLE_PATCHED, &b::WHISTLE_LEGACY),
+        (&b::DUMP_ORIG, &b::DUMP_PATCHED, &b::DUMP_LEGACY),
+    ]
+}
+
+fn find(data: &[u8], pat: &[u8]) -> Option<usize> {
+    data.windows(pat.len()).position(|w| w == pat)
+}
+
+/// True when the current co-op whistle (or a test-4/5 version of it) is installed.
+pub fn is_echelon_u_whistle_patched(data: &[u8]) -> bool {
+    whistle_sites()
+        .iter()
+        .all(|(_, p, l)| find(data, p).is_some() || find(data, l).is_some())
+        || find(data, &crate::coop_gamepad_whistle_bytes::WHISTLE_LEGACY).is_some()
+}
+
+pub fn patch_echelon_u_whistle_bytes(data: &mut [u8]) -> Result<usize> {
+    let mut first = 0;
+    for (i, (o, p, l)) in whistle_sites().iter().enumerate() {
+        let pos = if let Some(pos) = find(data, p) {
+            pos
+        } else if let Some(pos) = find(data, l).or_else(|| find(data, o)) {
+            data[pos..pos + p.len()].copy_from_slice(p);
+            pos
+        } else {
+            bail!("Could not locate co-op whistle site {} in Echelon.u", i);
+        };
+        if i == 0 {
+            first = pos;
+        }
+    }
+    Ok(first)
+}
+
+pub fn revert_echelon_u_whistle_bytes(data: &mut [u8]) -> bool {
+    let mut any = false;
+    for (o, p, l) in whistle_sites() {
+        for pat in [p, l] {
+            if let Some(pos) = find(data, pat) {
+                data[pos..pos + o.len()].copy_from_slice(o);
+                any = true;
+            }
+        }
+    }
+    any
+}
+
+/// Whistle mode for the gamepad bindings in `SplinterCell3User.ini`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhistleBinding {
+    Retail,
+    KeyboardOnly,
+    KeyboardAndGamepad,
+}
+
+impl WhistleBinding {
+    pub fn from_flags(whistle: bool, gamepad: bool) -> Self {
+        match (whistle, gamepad) {
+            (true, true) => Self::KeyboardAndGamepad,
+            (true, false) => Self::KeyboardOnly,
+            _ => Self::Retail,
+        }
+    }
+}
+
+const INI_RB_RETAIL: &[u8] = b"Command=\"CoopAction | Whistle\",Alias=\"CoopActionWhistle\"";
+const INI_RB_KEYBOARD: &[u8] = b"Command=\"CoopAction\",Alias=\"CoopActionWhistle\"";
+/// `bRightButtonDown` marks the press as RB for the gamepad rules (scripts never read it; the right
+/// mouse button sets it too when alt-firing).
+const INI_RB_GAMEPAD: &[u8] = b"Command=\"Button bRightButtonDown | CoopAction | DumpEchelonControlState\",Alias=\"CoopActionWhistle\"";
+/// What test 5 wrote; upgraded or reverted like the others.
+const INI_RB_GAMEPAD_LEGACY: &[u8] = b"Command=\"CoopAction | DumpEchelonControlState\",Alias=\"CoopActionWhistle\"";
+const INI_L3_RETAIL: &[u8] = b"Command=\"Button bAnalogLeft | SwitchHandness | SideToWall | ZoomInOut\",Alias=\"SwitchHandZoom\"";
+const INI_L3_GAMEPAD: &[u8] = b"Command=\"Button bAnalogLeft | SwitchHandness | SideToWall | ZoomInOut | DumpEchelonControlState\",Alias=\"SwitchHandZoom\"";
+
+fn replace_first_of(data: &[u8], variants: &[&[u8]], target: &[u8]) -> Option<Vec<u8>> {
+    if data.windows(target.len()).any(|w| w == target) {
+        return None;
+    }
+    for v in variants {
+        if let Some(pos) = data.windows(v.len()).position(|w| w == *v) {
+            let mut out = Vec::with_capacity(data.len() + target.len());
+            out.extend_from_slice(&data[..pos]);
+            out.extend_from_slice(target);
+            out.extend_from_slice(&data[pos + v.len()..]);
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Rewrites the gamepad Coop Action (RB) and L3 aliases for the mode. `None` = nothing to do.
+pub fn sync_user_ini_whistle_binding(data: &[u8], mode: WhistleBinding) -> Option<Vec<u8>> {
+    let all_rb: [&[u8]; 4] = [INI_RB_RETAIL, INI_RB_KEYBOARD, INI_RB_GAMEPAD_LEGACY, INI_RB_GAMEPAD];
+    let all_l3: [&[u8]; 2] = [INI_L3_RETAIL, INI_L3_GAMEPAD];
+    let (rb, l3) = match mode {
+        WhistleBinding::Retail => (INI_RB_RETAIL, INI_L3_RETAIL),
+        WhistleBinding::KeyboardOnly => (INI_RB_KEYBOARD, INI_L3_RETAIL),
+        WhistleBinding::KeyboardAndGamepad => (INI_RB_GAMEPAD, INI_L3_GAMEPAD),
+    };
+    let mut cur = data.to_vec();
+    let mut changed = false;
+    if let Some(n) = replace_first_of(&cur, &all_rb, rb) {
+        cur = n;
+        changed = true;
+    }
+    if let Some(n) = replace_first_of(&cur, &all_l3, l3) {
+        cur = n;
+        changed = true;
+    }
+    changed.then_some(cur)
+}
+
+/// The game reads bindings from `%ProgramData%\\Ubisoft\\Tom Clancy's Splinter Cell Chaos Theory`
+/// (`SplinterCell3User.ini` and each `Profiles\\<name>\\<name>.ini`), not the template in `System`.
+pub fn profile_binding_files(data_root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let user = data_root.join("SplinterCell3User.ini");
+    if user.is_file() {
+        out.push(user);
+    }
+    if let Ok(rd) = std::fs::read_dir(data_root.join("Profiles")) {
+        for dir in rd.flatten() {
+            let p = dir.path();
+            if !p.is_dir() {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                let ini = p.join(format!("{name}.ini"));
+                if ini.is_file() {
+                    out.push(ini);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn game_profile_data_root() -> Option<PathBuf> {
+    let base = std::env::var_os("ProgramData")?;
+    let root = PathBuf::from(base).join("Ubisoft").join("Tom Clancy's Splinter Cell Chaos Theory");
+    root.is_dir().then_some(root)
+}
+
+/// Rewrites the whistle bindings in every profile file; keeps `<file>.scct_whistle.bak` once.
+/// Returns the files changed.
+pub fn sync_profile_whistle_bindings(data_root: &Path, mode: WhistleBinding) -> Result<Vec<PathBuf>> {
+    let mut changed = Vec::new();
+    for path in profile_binding_files(data_root) {
+        let Ok(ini) = std::fs::read(&path) else {
+            continue;
+        };
+        if let Some(edited) = sync_user_ini_whistle_binding(&ini, mode) {
+            let bak = PathBuf::from(format!("{}.scct_whistle.bak", path.display()));
+            if !bak.exists() {
+                std::fs::write(&bak, &ini).with_context(|| format!("Backing up {}", path.display()))?;
+            }
+            write_file_clearing_readonly(&path, &edited)?;
+            changed.push(path);
+        }
+    }
+    Ok(changed)
+}
+
+/// Gamepad mode is recorded in the bindings, not in `Echelon.u` (both whistle modes share the patch).
+/// Returns `None` when no binding `.ini` files exist on disk yet.
+pub fn detect_gamepad_whistle_binding_installed(game_root: &Path) -> Option<bool> {
+    let mut files = game_profile_data_root()
+        .map(|r| profile_binding_files(&r))
+        .unwrap_or_default();
+    if files.is_empty() {
+        files.push(find_child_ci(&find_child_ci(game_root, "System"), "SplinterCell3User.ini"));
+    }
+    if !files.iter().any(|p| p.is_file()) {
+        return None;
+    }
+    Some(files.iter().any(|p| {
+        std::fs::read(p).is_ok_and(|d| {
+            d.windows(INI_RB_GAMEPAD.len()).any(|w| w == INI_RB_GAMEPAD)
+                || d.windows(INI_RB_GAMEPAD_LEGACY.len()).any(|w| w == INI_RB_GAMEPAD_LEGACY)
+        })
+    }))
+}
+
+/// Brings `System/SplinterCell3User.ini`'s gamepad Coop Action binding in line with the switch.
+pub fn sync_gamepad_whistle_binding(game_root: &Path, mode: WhistleBinding) -> Result<bool> {
+    let system_dir = find_child_ci(game_root, "System");
+    let path = find_child_ci(&system_dir, "SplinterCell3User.ini");
+    let mut any = false;
+    if let Ok(ini) = std::fs::read(&path) {
+        if let Some(edited) = sync_user_ini_whistle_binding(&ini, mode) {
+            write_file_clearing_readonly(&path, &edited)?;
+            any = true;
+        }
+    }
+    if let Some(root) = game_profile_data_root() {
+        let changed = sync_profile_whistle_bindings(&root, mode)?;
+        for p in &changed {
+            scct_log!("  [INI] Whistle bindings {:?}: {}", mode, p.display());
+        }
+        any |= !changed.is_empty();
+    }
+    Ok(any)
+}
+
 pub fn is_coop_endmission_dispatch_patched(data: &[u8]) -> bool {
     are_byte_sites_patched(data, COOP_ENDMISSION_DISPATCH_SITES)
 }
@@ -1225,6 +1465,10 @@ pub struct ModFlags {
     pub engine_u_varobject_fix: bool,
     pub coop_interaction_lock_fixes: bool,
     pub coop_aivolume_leave_guard: bool,
+    /// Controller rumble (from Enhanced SCCT). Independent of the whistle.
+    pub coop_rumble: bool,
+    pub coop_whistle: bool,
+    pub coop_whistle_gamepad: bool,
     // 5. Archives & Map UPK Conversion
     pub umd_coop_missions_and_loc: bool,
     pub umd_lan_menu_caption: bool,
@@ -1239,6 +1483,8 @@ pub struct ModFlags {
     pub runtime_desync_monitor_dump: bool,
     pub runtime_bypass_checksum_disconnect: bool,
     pub runtime_quicksave_persistence: bool,
+    pub runtime_nucleus_window_fix: bool,
+    pub runtime_coop_subtitles: bool,
 }
 
 pub const FLAG_DESCRIPTORS: &[FlagDescriptor] = &[
@@ -1410,6 +1656,33 @@ pub const FLAG_DESCRIPTORS: &[FlagDescriptor] = &[
     },
     FlagDescriptor {
         group: FlagGroup::Gameplay,
+        short_name: "coop_rumble",
+        label: "Controller Rumble (from Enhanced SCCT) (0x10BBCC00 + UpdateRumble -> XInput)",
+        tooltip: "Gamepad rumble in single-player and co-op (shots, explosions, lock picking, hits). Local only, does not touch the whistle.",
+        requires_heavy_rebuild: false,
+        get: |f| f.coop_rumble,
+        get_mut: |f| &mut f.coop_rumble,
+    },
+    FlagDescriptor {
+        group: FlagGroup::Gameplay,
+        short_name: "coop_whistle",
+        label: "Whistle in Co-op, keyboard only (Echelon.u Whistle + gamepad alias)",
+        tooltip: "Lets Sam whistle on co-op maps (Whistle key, default V). No cooldown in co-op, so both games agree. Both players must use the same setting.",
+        requires_heavy_rebuild: false,
+        get: |f| f.coop_whistle,
+        get_mut: |f| &mut f.coop_whistle,
+    },
+    FlagDescriptor {
+        group: FlagGroup::Gameplay,
+        short_name: "coop_whistle_gamepad",
+        label: "Co-op Whistle on Gamepad (L3 in the open, Coop Action on a wall or aiming)",
+        tooltip: "Needs the co-op whistle on. Gamepad: L3 whistles when not on a wall and not aiming; Coop Action whistles on a wall or while aiming. Keyboard V whistles anywhere.",
+        requires_heavy_rebuild: false,
+        get: |f| f.coop_whistle_gamepad,
+        get_mut: |f| &mut f.coop_whistle_gamepad,
+    },
+    FlagDescriptor {
+        group: FlagGroup::Gameplay,
         short_name: "coop_interactions",
         label: "Co-op Interaction Lock, Lifecycle & Multi-Player IPC Fixes (16 sites)",
         tooltip: "Fixes GIM::InitInteract orphaned bLock, GIM::PostInteract unlock, Destroy() LockedList UAF cleanup, deterministic stale-lock reclaimer (Bank/Displace ropes & SP interactions), and multi-player IPC ownership.",
@@ -1545,6 +1818,24 @@ pub const FLAG_DESCRIPTORS: &[FlagDescriptor] = &[
         get: |f| f.runtime_quicksave_persistence,
         get_mut: |f| &mut f.runtime_quicksave_persistence,
     },
+    FlagDescriptor {
+        group: FlagGroup::RuntimeDiag,
+        short_name: "nucleus_window_fix",
+        label: "Fix Nucleus Window Freeze (Clear d3d9.dll AlwaysOnTop in RAM)",
+        tooltip: "Clears Nucleus d3d9.dll AlwaysOnTop byte in memory at launch/attach to prevent split-screen mission-load freezes.",
+        requires_heavy_rebuild: false,
+        get: |f| f.runtime_nucleus_window_fix,
+        get_mut: |f| &mut f.runtime_nucleus_window_fix,
+    },
+    FlagDescriptor {
+        group: FlagGroup::RuntimeDiag,
+        short_name: "coop_subtitles",
+        label: "Subtitles for Interrogations & Guard Conversations (English, RAM)",
+        tooltip: "Shows the game's localized text lines in Lambert's message box for Talk() voice lines at launch/attach.",
+        requires_heavy_rebuild: false,
+        get: |f| f.runtime_coop_subtitles,
+        get_mut: |f| &mut f.runtime_coop_subtitles,
+    },
 ];
 
 impl Default for ModFlags {
@@ -1571,7 +1862,7 @@ fn sync_exe_toggle(
 }
 
 impl ModFlags {
-    /// Standard Co-op Mod preset: 31/33 standard features enabled; keeps Checksum Disconnect Bypass and COOP_AIZONE_ENABLE OFF.
+    /// Standard Co-op Mod preset: 36/38 standard features enabled; keeps Checksum Disconnect Bypass and AI Zone Wake OFF.
     pub const fn standard_coop() -> Self {
         Self {
             net_multi_nic_adapter_fix: true,
@@ -1594,6 +1885,9 @@ impl ModFlags {
             eev_remote_hacking: true,
             coop_interaction_lock_fixes: true,
             coop_aivolume_leave_guard: true,
+            coop_rumble: true,
+            coop_whistle: true,
+            coop_whistle_gamepad: true,
             engine_u_varobject_fix: true,
             umd_coop_missions_and_loc: true,
             umd_lan_menu_caption: true,
@@ -1607,6 +1901,8 @@ impl ModFlags {
             runtime_desync_monitor_dump: true,
             runtime_bypass_checksum_disconnect: false,
             runtime_quicksave_persistence: true,
+            runtime_nucleus_window_fix: true,
+            runtime_coop_subtitles: true,
         }
     }
 
@@ -1633,6 +1929,9 @@ impl ModFlags {
             eev_remote_hacking: false,
             coop_interaction_lock_fixes: false,
             coop_aivolume_leave_guard: false,
+            coop_rumble: false,
+            coop_whistle: false,
+            coop_whistle_gamepad: false,
             engine_u_varobject_fix: false,
             umd_coop_missions_and_loc: false,
             umd_lan_menu_caption: false,
@@ -1646,6 +1945,8 @@ impl ModFlags {
             runtime_desync_monitor_dump: false,
             runtime_bypass_checksum_disconnect: false,
             runtime_quicksave_persistence: false,
+            runtime_nucleus_window_fix: false,
+            runtime_coop_subtitles: false,
         }
     }
 
@@ -1737,7 +2038,7 @@ impl ModFlags {
         }
     }
 
-    /// Applies/reverts ONLY the 13 non-network gameplay/sync/pause `.exe` byte sites.
+    /// Applies/reverts ONLY the 14 non-network gameplay/sync/pause `.exe` byte sites.
     pub fn apply_gameplay_to_exe_bytes(&self, exe_bytes: &mut [u8]) -> Result<()> {
         type ExeSiteToggle = (
             bool,
@@ -1745,7 +2046,7 @@ impl ModFlags {
             fn(&mut [u8]) -> Result<usize>,
             fn(&mut [u8]) -> bool,
         );
-        let exe_toggles: [ExeSiteToggle; 13] = [
+        let exe_toggles: [ExeSiteToggle; 14] = [
             (
                 self.skel_getframe_once_per_tick,
                 is_skel_getframe_once_patched,
@@ -1824,6 +2125,12 @@ impl ModFlags {
                 patch_coop_aivolume_leave_guard_bytes,
                 revert_coop_aivolume_leave_guard_bytes,
             ),
+            (
+                self.coop_rumble,
+                is_coop_rumble_patched,
+                patch_coop_rumble_bytes,
+                revert_coop_rumble_bytes,
+            ),
         ];
         for (enabled, is_patched, patch, revert) in exe_toggles {
             sync_exe_toggle(exe_bytes, enabled, is_patched, patch, revert)?;
@@ -1865,6 +2172,12 @@ impl ModFlags {
         let eev_remote_hacking = std::fs::read(&echelon_u_path)
             .map(|buf| is_echelon_u_eev_patched(&buf))
             .unwrap_or(false);
+        let coop_whistle = std::fs::read(&echelon_u_path)
+            .map(|buf| is_echelon_u_whistle_patched(&buf))
+            .unwrap_or(false);
+        let coop_whistle_gamepad = coop_whistle
+            && detect_gamepad_whistle_binding_installed(game_root)
+                .unwrap_or_else(|| prev.is_some_and(|p| p.coop_whistle_gamepad));
 
         let engine_u_path = find_child_ci(&system_dir, "Engine.u");
         let engine_u_varobject_fix = std::fs::read(&engine_u_path)
@@ -1910,11 +2223,13 @@ impl ModFlags {
             )
         });
 
-        let (trace, mon, qs) = prev.map_or((true, true, true), |p| {
+        let (trace, mon, qs, win_fix, subs) = prev.map_or((true, true, true, true, true), |p| {
             (
                 p.runtime_startup_trace_hooks,
                 p.runtime_desync_monitor_dump,
                 p.runtime_quicksave_persistence,
+                p.runtime_nucleus_window_fix,
+                p.runtime_coop_subtitles,
             )
         });
 
@@ -1939,6 +2254,9 @@ impl ModFlags {
             eev_remote_hacking,
             coop_interaction_lock_fixes: is_coop_interaction_lock_fixes_patched(&exe_bytes),
             coop_aivolume_leave_guard: is_coop_aivolume_leave_guard_patched(&exe_bytes),
+            coop_rumble: is_coop_rumble_patched(&exe_bytes),
+            coop_whistle,
+            coop_whistle_gamepad,
             engine_u_varobject_fix,
             umd_coop_missions_and_loc: umd_opts.coop_missions_and_loc,
             umd_lan_menu_caption: umd_opts.lan_menu_caption,
@@ -1952,6 +2270,8 @@ impl ModFlags {
             runtime_desync_monitor_dump: mon,
             runtime_bypass_checksum_disconnect: is_startup_checksum_bypass_patched(&exe_bytes),
             runtime_quicksave_persistence: qs,
+            runtime_nucleus_window_fix: win_fix,
+            runtime_coop_subtitles: subs,
         })
     }
 }
@@ -1998,7 +2318,7 @@ fn has_any_generated_coop_artifacts(maps_dir: &Path, gen_loadings_dir: &Path) ->
     false
 }
 
-/// Synchronizes all 33 mod flags incrementally: `.exe`, `Echelon.u`, `Engine.u`, loose `MapRotation.ini`,
+/// Synchronizes all 38 mod flags incrementally: `.exe`, `Echelon.u`, `Engine.u`, loose `MapRotation.ini`,
 /// `dynamic-pc.umd`, and `Data/Maps/*_COOP.*` / `GenLoadings` are only rewritten when out of sync.
 pub fn sync_mod_flags(
     game_root: &Path,
@@ -2075,13 +2395,26 @@ fn sync_mod_flags_inner(
         } else {
             revert_echelon_u_eev_bytes(&mut echelon_bytes);
         }
+        if flags.coop_whistle {
+            // Idempotent; also upgrades a test-4/5 install to the face-free co-op whistle.
+            patch_echelon_u_whistle_bytes(&mut echelon_bytes)?;
+        } else {
+            revert_echelon_u_whistle_bytes(&mut echelon_bytes);
+        }
         if echelon_bytes != orig_echelon {
-            if !echelon_u_bak_path.exists() && !is_echelon_u_eev_patched(&orig_echelon) {
+            if !echelon_u_bak_path.exists()
+                && !is_echelon_u_eev_patched(&orig_echelon)
+                && !is_echelon_u_whistle_patched(&orig_echelon)
+            {
                 std::fs::copy(&echelon_u_path, &echelon_u_bak_path)?;
             }
             write_file_clearing_readonly(&echelon_u_path, &echelon_bytes)?;
         }
     }
+
+    // 2a. Sync System/SplinterCell3User.ini + %ProgramData% profile gamepad Coop Action bindings
+    let whistle_mode = WhistleBinding::from_flags(flags.coop_whistle, flags.coop_whistle_gamepad);
+    sync_gamepad_whistle_binding(game_root, whistle_mode)?;
 
     // 2b. Sync System/Engine.u (LevelInfo.PostBeginPlay VarObject SoundMapName fix)
     let engine_u_path = find_child_ci(&system_dir, "Engine.u");
@@ -2307,6 +2640,7 @@ pub fn are_gameplay_fixes_applied(exe_path: &Path) -> bool {
             && is_ai_visibility_culling_disabled(&data)
             && is_coop_interaction_lock_fixes_patched(&data)
             && is_coop_aivolume_leave_guard_patched(&data)
+            && is_coop_rumble_patched(&data)
     } else {
         false
     }
@@ -2371,6 +2705,11 @@ pub fn revert_exe_fixes(exe_path: &Path) -> Result<bool> {
 
     if revert_coop_aivolume_leave_guard_bytes(&mut data) {
         scct_log!("  [EXE] Reverted Co-op EAIVolume PawnLeavingVolume guard (0x10A9731B)");
+        changed = true;
+    }
+
+    if revert_coop_rumble_bytes(&mut data) {
+        scct_log!("  [EXE] Reverted controller rumble mode (0x10BBCC00)");
         changed = true;
     }
 
@@ -2479,6 +2818,15 @@ pub fn patch_exe_fixes(exe_path: &Path, exe_bak_path: &Path) -> Result<()> {
         scct_log!(
             "  [EXE] Patched Co-op EAIVolume PawnLeavingVolume guard (2 sites, first @ 0x{:06X})",
             vol_off
+        );
+        modified = true;
+    }
+
+    if !is_coop_rumble_patched(&data) {
+        let rumble_off = patch_coop_rumble_bytes(&mut data)?;
+        scct_log!(
+            "  [EXE] Patched controller rumble mode (0x10BBCC00) @ 0x{:06X}",
+            rumble_off
         );
         modified = true;
     }
@@ -2602,6 +2950,10 @@ pub fn restore_vanilla(game_root: &Path) -> Result<()> {
     if loose_bak.exists() {
         std::fs::copy(&loose_bak, &loose_rot)?;
         scct_log!("  [INI] Restored loose System/MapRotation.ini");
+    }
+
+    if let Err(e) = sync_gamepad_whistle_binding(game_root, WhistleBinding::Retail) {
+        scct_log!("  [INI] Warning reverting whistle binding: {:#}", e);
     }
 
     remove_version_file(game_root)?;
@@ -2933,8 +3285,94 @@ mod tests {
     }
 
     #[test]
+    fn test_user_ini_whistle_binding_modes_round_trip() {
+        let ini = b"A=1\r\nAliases[17]=(Command=\"CoopAction | Whistle\",Alias=\"CoopActionWhistle\")\r\nAliases[23]=(Command=\"Button bAnalogLeft | SwitchHandness | SideToWall | ZoomInOut\",Alias=\"SwitchHandZoom\")\r\n".to_vec();
+        let has = |d: &[u8], s: &[u8]| d.windows(s.len()).any(|w| w == s);
+        let kb = sync_user_ini_whistle_binding(&ini, WhistleBinding::KeyboardOnly).unwrap();
+        assert!(has(&kb, INI_RB_KEYBOARD) && has(&kb, INI_L3_RETAIL));
+        let gp = sync_user_ini_whistle_binding(&kb, WhistleBinding::KeyboardAndGamepad).unwrap();
+        assert!(has(&gp, INI_RB_GAMEPAD) && has(&gp, INI_L3_GAMEPAD));
+        assert!(sync_user_ini_whistle_binding(&gp, WhistleBinding::KeyboardAndGamepad).is_none());
+        let legacy = String::from_utf8_lossy(&gp).replace("Button bRightButtonDown | CoopAction", "CoopAction").into_bytes();
+        assert_eq!(sync_user_ini_whistle_binding(&legacy, WhistleBinding::KeyboardAndGamepad).unwrap(), gp);
+        let back = sync_user_ini_whistle_binding(&gp, WhistleBinding::Retail).unwrap();
+        assert_eq!(back, ini);
+        assert!(sync_user_ini_whistle_binding(&ini, WhistleBinding::Retail).is_none());
+    }
+
+    #[test]
+    fn test_profile_whistle_bindings_round_trip() {
+        let root = std::env::temp_dir().join(format!("scct_profiles_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Profiles").join("DEFAULT")).unwrap();
+        let ini = b"Aliases[16]=(Command=\"CoopAction | Whistle\",Alias=\"CoopActionWhistle\")\r\nAliases[22]=(Command=\"Button bAnalogLeft | SwitchHandness | SideToWall | ZoomInOut\",Alias=\"SwitchHandZoom\")\r\nJoy6=CoopActionWhistle\r\n".to_vec();
+        let user = root.join("SplinterCell3User.ini");
+        let prof = root.join("Profiles").join("DEFAULT").join("DEFAULT.ini");
+        std::fs::write(&user, &ini).unwrap();
+        std::fs::write(&prof, &ini).unwrap();
+        let changed = sync_profile_whistle_bindings(&root, WhistleBinding::KeyboardAndGamepad).unwrap();
+        assert_eq!(changed.len(), 2);
+        let has = |p: &Path, s: &[u8]| std::fs::read(p).unwrap().windows(s.len()).any(|w| w == s);
+        assert!(has(&prof, INI_RB_GAMEPAD) && has(&prof, INI_L3_GAMEPAD));
+        assert!(PathBuf::from(format!("{}.scct_whistle.bak", prof.display())).is_file());
+        assert!(sync_profile_whistle_bindings(&root, WhistleBinding::KeyboardAndGamepad).unwrap().is_empty());
+        sync_profile_whistle_bindings(&root, WhistleBinding::Retail).unwrap();
+        assert_eq!(std::fs::read(&prof).unwrap(), ini);
+        assert_eq!(std::fs::read(&user).unwrap(), ini);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_coop_rumble_and_whistle_patches_round_trip() {
+        let mut exe = vec![0xCCu8; 64];
+        exe.extend_from_slice(COOP_RUMBLE_ORIG);
+        exe.extend(vec![0xCCu8; 64]);
+        let exe_orig = exe.clone();
+        assert!(!is_coop_rumble_patched(&exe));
+        patch_coop_rumble_bytes(&mut exe).unwrap();
+        assert!(is_coop_rumble_patched(&exe));
+        assert_eq!(&exe[64 + 14..64 + 17], crate::coop_rumble::RUMBLE_MODE_ON);
+        assert!(revert_coop_rumble_bytes(&mut exe));
+        assert_eq!(exe, exe_orig);
+
+        use crate::coop_gamepad_whistle_bytes as b;
+        assert_eq!(b::WHISTLE_ORIG.len(), b::WHISTLE_PATCHED.len());
+        assert_eq!(b::DUMP_ORIG.len(), b::DUMP_PATCHED.len());
+        assert_eq!(&b::DUMP_ORIG[0..4], &252i32.to_le_bytes());
+        let build = |w: &[u8], d: &[u8]| {
+            let mut u = vec![0u8; 16];
+            u.extend_from_slice(w);
+            u.extend(vec![0u8; 16]);
+            u.extend_from_slice(d);
+            u.extend(vec![0u8; 16]);
+            u
+        };
+        let retail = build(&b::WHISTLE_ORIG, &b::DUMP_ORIG);
+        let current = build(&b::WHISTLE_PATCHED, &b::DUMP_PATCHED);
+        // retail -> patched -> retail
+        let mut u = retail.clone();
+        assert!(!is_echelon_u_whistle_patched(&u));
+        patch_echelon_u_whistle_bytes(&mut u).unwrap();
+        assert_eq!(u, current);
+        patch_echelon_u_whistle_bytes(&mut u).unwrap();
+        assert_eq!(u, current);
+        assert!(revert_echelon_u_whistle_bytes(&mut u));
+        assert_eq!(u, retail);
+        // test-4 install (Whistle only) and test-5 install (both legacy) upgrade and revert
+        for legacy in [build(&b::WHISTLE_LEGACY, &b::DUMP_ORIG), build(&b::WHISTLE_LEGACY, &b::DUMP_LEGACY)] {
+            assert!(is_echelon_u_whistle_patched(&legacy));
+            let mut up = legacy.clone();
+            patch_echelon_u_whistle_bytes(&mut up).unwrap();
+            assert_eq!(up, current);
+            let mut down = legacy.clone();
+            revert_echelon_u_whistle_bytes(&mut down);
+            assert_eq!(down, retail);
+        }
+    }
+
+    #[test]
     fn test_mod_flags_descriptor_table_integrity() {
-        assert_eq!(FLAG_DESCRIPTORS.len(), 33);
+        assert_eq!(FLAG_DESCRIPTORS.len(), 38);
         let mut seen = HashSet::new();
         for d in FLAG_DESCRIPTORS {
             assert!(seen.insert(d.short_name), "duplicate short_name {}", d.short_name);
@@ -2945,7 +3383,7 @@ mod tests {
             *(d.get_mut)(&mut flags) = true;
             assert!((d.get)(&flags));
         }
-        // After flipping every descriptor true, only runtime_bypass_checksum_disconnect and coop_aizone_enable differ from standard_coop
+        // After flipping every descriptor true, only the opt-in flags differ from standard_coop
         let mut expected_all = ModFlags::standard_coop();
         expected_all.coop_aizone_enable = true;
         expected_all.runtime_bypass_checksum_disconnect = true;
@@ -2969,6 +3407,7 @@ mod tests {
         let clean_exe = clean_root.join("System/splintercell3.exe");
         let clean_echelon = clean_root.join("System/Echelon.u");
         let clean_engine = clean_root.join("System/Engine.u");
+        let clean_user_ini = clean_root.join("System/SplinterCell3User.ini");
         if !clean_exe.exists() {
             return;
         }
@@ -2982,6 +3421,7 @@ mod tests {
         let test_bak = sys.join("splintercell3.exe.bak");
         let test_echelon = sys.join("Echelon.u");
         let test_engine = sys.join("Engine.u");
+        let test_user_ini = sys.join("SplinterCell3User.ini");
         std::fs::copy(&clean_exe, &test_exe).unwrap();
         if clean_echelon.exists() {
             std::fs::copy(&clean_echelon, &test_echelon).unwrap();
@@ -2989,6 +3429,12 @@ mod tests {
         let vanilla_engine = if clean_engine.exists() {
             std::fs::copy(&clean_engine, &test_engine).unwrap();
             Some(std::fs::read(&test_engine).unwrap())
+        } else {
+            None
+        };
+        let vanilla_user_ini = if clean_user_ini.exists() {
+            std::fs::copy(&clean_user_ini, &test_user_ini).unwrap();
+            Some(std::fs::read(&test_user_ini).unwrap())
         } else {
             None
         };
@@ -3048,7 +3494,7 @@ mod tests {
         assert!(!String::from_utf8_lossy(&std::fs::read(&loose_rot).unwrap())
             .contains("01_Lighthouse_COOP"));
 
-        // Disable all 33 flags -> exe & Engine.u bytes match 100% vanilla and Echelon.u reverts
+        // Disable all 38 flags -> exe & Engine.u bytes match 100% vanilla and Echelon.u reverts
         let all_off = ModFlags::all_disabled();
         sync_mod_flags(&dir, &all_off, None).unwrap();
         assert_eq!(std::fs::read(&test_exe).unwrap(), vanilla_exe);
@@ -3058,6 +3504,9 @@ mod tests {
         if let Some(orig_eng) = vanilla_engine {
             assert_eq!(std::fs::read(&test_engine).unwrap(), orig_eng);
             assert!(!is_engine_u_varobject_patched(&orig_eng));
+        }
+        if let Some(orig_ini) = vanilla_user_ini {
+            assert_eq!(std::fs::read(&test_user_ini).unwrap(), orig_ini);
         }
         assert_eq!(ModFlags::detect_from_disk(&dir, Some(&all_off)), Some(all_off));
 

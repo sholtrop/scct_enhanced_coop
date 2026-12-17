@@ -360,6 +360,11 @@ pub struct PatcherApp {
     // Running / attached game processes (supports multiple simultaneous Nucleus Co-op instances)
     active_game_pids: Arc<Mutex<HashSet<u32>>>,
 
+    // Nucleus split-screen audio routing (sound from Both / Instance #1 / Instance #2); saved in System/scct_enhancer_options.ini
+    nucleus_audio: crate::nucleus_audio::NucleusAudioPrefs,
+    // Log panel collapsed / expanded (collapsed by default to give the settings room)
+    log_open: bool,
+
     // Nucleus Co-op / External Attach Mode
     nucleus_net_mode: NucleusNetModeChoice,
     nucleus_pair_ip1: String,
@@ -391,7 +396,7 @@ pub struct PatcherApp {
     // Show debug/mod flag UI controls only when `--dev` is passed at startup
     dev_mode: bool,
 
-    // Per-feature patch toggles across all 6 mod groups (33 toggles)
+    // Per-feature patch toggles across all 6 mod groups (38 toggles)
     patch_flags: crate::patcher::ModFlags,
     applied_flags: Option<crate::patcher::ModFlags>,
     applying_flags: bool,
@@ -460,6 +465,8 @@ impl PatcherApp {
             keepalive: None,
             session_monitor: None,
             persistent_quick_saves: None,
+            nucleus_audio: crate::nucleus_audio::NucleusAudioPrefs::default(),
+            log_open: false,
             disconnect_notice: None,
             server_host: crate::stun::DEFAULT_SERVER_HOST.to_string(),
             stun_port: crate::stun::DEFAULT_STUN_PORT,
@@ -622,6 +629,8 @@ impl PatcherApp {
         reset_to_default: bool,
     ) {
         let detected = crate::patcher::ModFlags::detect_from_disk(root, Some(&self.patch_flags));
+        self.nucleus_audio = crate::nucleus_audio::load_prefs(root);
+        crate::coop_rumble::set_strength(crate::coop_rumble::load_strength(root));
         if !self.dev_mode || reset_to_default {
             self.patch_flags = crate::patcher::ModFlags::default();
         }
@@ -733,6 +742,8 @@ impl PatcherApp {
             inject_lan_net_globals: self.patch_flags.net_multi_nic_adapter_fix,
             inject_nat_direct_target: self.patch_flags.net_nat_and_direct_ip,
             enable_persistent_quicksave_load: self.patch_flags.runtime_quicksave_persistence,
+            enable_coop_subtitles: self.patch_flags.runtime_coop_subtitles,
+            install_nucleus_window_fix: self.patch_flags.runtime_nucleus_window_fix,
         }
     }
 
@@ -877,9 +888,9 @@ impl PatcherApp {
         let mut qs_toggled = false;
         ui.horizontal_wrapped(|ui| {
             if ui
-                .button(RichText::new("All Standard ON (31/33)").size(11.0))
+                .button(RichText::new("All Standard ON (36/38)").size(11.0))
                 .on_hover_text(
-                    "Enables all 31 standard Co-op Mod features (keeps Checksum Disconnect Bypass and execAddPlayerInZones AI Zone Wake OFF)",
+                    "Enables all 36 standard Co-op Mod features (keeps Checksum Disconnect Bypass and execAddPlayerInZones AI Zone Wake OFF)",
                 )
                 .clicked()
             {
@@ -897,7 +908,7 @@ impl PatcherApp {
                 qs_toggled = true;
             }
             if ui
-                .button(RichText::new("Net Only (2/33)").size(11.0))
+                .button(RichText::new("Net Only (2/38)").size(11.0))
                 .on_hover_text(
                     "Enables ONLY Multi-NIC LAN & Direct-IP NAT hooks; reverts all gameplay, menu, UMD, MapRotation, and UPK changes to vanilla",
                 )
@@ -909,7 +920,7 @@ impl PatcherApp {
             if ui
                 .button(RichText::new("All OFF (100% Vanilla)").size(11.0))
                 .on_hover_text(
-                    "Disables ALL 33 mod flags: restores vanilla EXE, Echelon.u, Engine.u, dynamic-pc.umd, MapRotation.ini, removes *_COOP.* maps, and skips all runtime hooks",
+                    "Disables ALL 38 mod flags: restores vanilla EXE, Echelon.u, Engine.u, dynamic-pc.umd, MapRotation.ini, removes *_COOP.* maps, and skips all runtime hooks",
                 )
                 .clicked()
             {
@@ -1011,6 +1022,31 @@ impl PatcherApp {
                                     if d.short_name == "quicksave_persist" {
                                         qs_toggled = true;
                                     }
+                                }
+                                if d.short_name == "coop_rumble" && val {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(20.0);
+                                        ui.label(RichText::new("Rumble strength:").size(11.0));
+                                        let cur = crate::coop_rumble::strength();
+                                        let mut pick = cur;
+                                        egui::ComboBox::from_id_salt("rumble_strength")
+                                            .selected_text(cur.label())
+                                            .show_ui(ui, |ui| {
+                                                for s in [
+                                                    crate::coop_rumble::RumbleStrength::Normal,
+                                                    crate::coop_rumble::RumbleStrength::Strong,
+                                                    crate::coop_rumble::RumbleStrength::Max,
+                                                ] {
+                                                    ui.selectable_value(&mut pick, s, s.label());
+                                                }
+                                            });
+                                        if pick != cur {
+                                            crate::coop_rumble::set_strength(pick);
+                                            if let Some(root) = self.resolved_root.clone() {
+                                                crate::coop_rumble::save_strength(&root, pick);
+                                            }
+                                        }
+                                    });
                                 }
                             }
                         });
@@ -1336,6 +1372,20 @@ impl PatcherApp {
         ctx.request_repaint();
     }
 
+    fn sync_pending_flags_before_nucleus_attach(&mut self, root: &Path) -> bool {
+        if self.applied_flags.as_ref() == Some(&self.patch_flags) {
+            return true;
+        }
+        if crate::launcher::find_running_scct_processes().is_empty() {
+            return self.prepare_mod_flags_before_launch(root, None);
+        }
+        self.log_lines.push(
+            ">>> [NUCLEUS] Close Chaos Theory first to apply pending flag changes; attaching with current disk files."
+                .to_string(),
+        );
+        true
+    }
+
     fn attach_running_games_once(&mut self, ctx: &egui::Context) {
         let Some(root) = self.resolved_root.clone() else {
             self.log_lines
@@ -1350,6 +1400,10 @@ impl PatcherApp {
                 return;
             }
         };
+
+        if !self.sync_pending_flags_before_nucleus_attach(&root) {
+            return;
+        }
 
         let _ = crate::launcher::prepare_exe_for_nucleus_lan(
             &root,
@@ -1482,6 +1536,10 @@ impl PatcherApp {
         };
         self.stop_nucleus_watcher();
 
+        if !self.sync_pending_flags_before_nucleus_attach(&root) {
+            return;
+        }
+
         match crate::launcher::prepare_exe_for_nucleus_lan(
             &root,
             self.patch_flags.runtime_bypass_checksum_disconnect,
@@ -1510,6 +1568,7 @@ impl PatcherApp {
         let bind_ip = self.selected_bind_ip;
 
         // If any instances are already attached from a previous mode, re-apply the selected mode right away.
+        let mut tracked_slots: HashMap<u32, usize> = HashMap::new();
         let mut initial_slot = 0usize;
         let existing_running = crate::launcher::find_running_scct_processes();
         for info in existing_running {
@@ -1546,9 +1605,16 @@ impl PatcherApp {
                     ));
                 }
             }
+            tracked_slots.insert(info.pid, initial_slot);
             initial_slot += 1;
         }
         self.nucleus_next_slot = initial_slot;
+        let nucleus_sound = self.nucleus_audio.sound;
+        if nucleus_sound != crate::nucleus_audio::NucleusSound::Both && !self.nucleus_audio.mute_used {
+            self.nucleus_audio.mute_used = true;
+            let _ = crate::nucleus_audio::save_prefs(&root, &self.nucleus_audio);
+        }
+        let unmute_leftovers = self.nucleus_audio.mute_used;
 
         self.log_lines.push(format!(
             ">>> [NUCLEUS] Watching for splintercell3.exe launches ({})... Click Play in Nucleus Co-op now!",
@@ -1559,6 +1625,12 @@ impl PatcherApp {
             let mut pending: HashMap<u32, Instant> = HashMap::new();
             let mut failed_pids: HashSet<u32> = HashSet::new();
             let mut next_slot = initial_slot;
+            let mut slot_by_pid = tracked_slots;
+            let mut sound_done: HashSet<u32> = HashSet::new();
+            let mut tick: u32 = 0;
+            // Frozen-window report: last lockstep step per window and when it last changed.
+            let mut stall: HashMap<u32, (u32, Instant)> = HashMap::new();
+            let mut stall_reported = false;
 
             loop {
                 let running = crate::launcher::find_running_scct_processes();
@@ -1630,6 +1702,7 @@ impl PatcherApp {
                                 )));
                             }
                             spawn_game_monitor(proc, tx.clone(), ctx_clone.clone(), root.clone());
+                            slot_by_pid.insert(pid, next_slot);
                             next_slot += 1;
                             ctx_clone.request_repaint();
                         }
@@ -1640,6 +1713,75 @@ impl PatcherApp {
                                 info.pid, e
                             )));
                             ctx_clone.request_repaint();
+                        }
+                    }
+                }
+
+                // Diagnostic: a co-op window whose lockstep step has not moved for a while is frozen;
+                // write what every window's threads are doing (changes nothing in the game).
+                tick = tick.wrapping_add(1);
+                if tick % 4 == 0 {
+                    stall.retain(|pid, _| live_set.contains(pid));
+                    let mut frozen = None;
+                    let mut any_moving = false;
+                    for &pid in slot_by_pid.keys() {
+                        match crate::stall_report::coop_step(pid) {
+                            Some(step) => {
+                                let e = stall.entry(pid).or_insert((step, Instant::now()));
+                                if e.0 != step {
+                                    *e = (step, Instant::now());
+                                    any_moving = true;
+                                } else if e.1.elapsed() >= Duration::from_secs(crate::stall_report::STALL_SECS) {
+                                    frozen = Some((pid, step));
+                                }
+                            }
+                            None => {
+                                stall.remove(&pid);
+                            }
+                        }
+                    }
+                    if any_moving && frozen.is_none() {
+                        stall_reported = false;
+                    }
+                    if let Some((fpid, fstep)) = frozen
+                        && !stall_reported
+                    {
+                        stall_reported = true;
+                        let reason = format!(
+                            "co-op step of PID {} unchanged at {} for {} s",
+                            fpid,
+                            fstep,
+                            crate::stall_report::STALL_SECS
+                        );
+                        for (&pid, &slot) in &slot_by_pid {
+                            if let Some(path) = crate::stall_report::write_report(&root, slot, pid, &reason) {
+                                let _ = tx.send(GuiEvent::Log(format!(
+                                    ">>> [FROZEN] Instance #{} looks frozen; report written: {}",
+                                    slot + 1,
+                                    path.display()
+                                )));
+                            }
+                        }
+                        ctx_clone.request_repaint();
+                    }
+                }
+
+                // Sound from one window only (Windows per-app mute; the game is unchanged).
+                if tick % 8 == 0 {
+                    slot_by_pid.retain(|pid, _| live_set.contains(pid));
+                    sound_done.retain(|pid| live_set.contains(pid));
+                    for (&pid, &slot) in &slot_by_pid {
+                        let mute = nucleus_sound.mute_slot(slot);
+                        if nucleus_sound == crate::nucleus_audio::NucleusSound::Both && (!unmute_leftovers || sound_done.contains(&pid)) {
+                            continue;
+                        }
+                        let sessions = crate::nucleus_audio::set_process_mute(pid, mute);
+                        if sessions > 0 && sound_done.insert(pid) {
+                            let _ = tx.send(GuiEvent::Log(format!(
+                                ">>> [SOUND] Instance #{} {}",
+                                slot + 1,
+                                if mute { "muted (sound from the other window only)" } else { "plays sound" }
+                            )));
                         }
                     }
                 }
@@ -1905,6 +2047,17 @@ impl eframe::App for PatcherApp {
         let central_frame =
             egui::Frame::central_panel(&ctx.style()).fill(Color32::from_rgb(18, 20, 24));
         egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
+            // Settings scroll on their own; the log keeps the bottom part of the window.
+            let settings_height = if self.log_open {
+                (ui.available_height() * 0.62).max(200.0)
+            } else {
+                (ui.available_height() - 34.0).max(200.0)
+            };
+            ScrollArea::vertical()
+                .id_salt("settings_scroll")
+                .max_height(settings_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
             ui.add_space(4.0);
 
             // Title
@@ -2681,6 +2834,37 @@ impl eframe::App for PatcherApp {
                                 });
                             }
 
+                            ui.add_space(3.0);
+                            let before_audio = self.nucleus_audio;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Sound from:")
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(180, 180, 180)),
+                                );
+                                let cur = self.nucleus_audio.sound;
+                                egui::ComboBox::from_id_salt("nucleus_sound")
+                                    .selected_text(cur.label())
+                                    .show_ui(ui, |ui| {
+                                        for m in [
+                                            crate::nucleus_audio::NucleusSound::Both,
+                                            crate::nucleus_audio::NucleusSound::Instance1,
+                                            crate::nucleus_audio::NucleusSound::Instance2,
+                                        ] {
+                                            ui.selectable_value(&mut self.nucleus_audio.sound, m, m.label());
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(
+                                        "One window only stops echo: mutes the other window in the Windows volume mixer (applied on Watch & Auto-Attach).",
+                                    );
+                            });
+                            if self.nucleus_audio != before_audio
+                                && let Some(root) = self.resolved_root.clone()
+                            {
+                                let _ = crate::nucleus_audio::save_prefs(&root, &self.nucleus_audio);
+                            }
+
                             ui.add_space(5.0);
                             ui.columns(2, |cols| {
                                 let (watch_label, watch_fill) = if is_watching {
@@ -2756,7 +2940,7 @@ impl eframe::App for PatcherApp {
 
             if self.dev_mode {
                 // =================================================================
-                // Mod Feature & Debug Flags (33 Toggles across 6 Groups)
+                // Mod Feature & Debug Flags (38 Toggles across 6 Groups)
                 // =================================================================
                 let debug_frame = egui::Frame::group(ui.style())
                     .fill(Color32::from_rgb(20, 24, 30))
@@ -2777,10 +2961,28 @@ impl eframe::App for PatcherApp {
                 ui.add_space(6.0);
             }
 
+                });
+            ui.add_space(4.0);
             // =================================================================
             // Output Log Console
             // =================================================================
-            ui.label(RichText::new("Log Output:").strong().size(12.5));
+            let arrow = if self.log_open { "▼" } else { "▶" };
+            let last = self.log_lines.last().map(|l| l.trim().to_string()).unwrap_or_default();
+            let header = if self.log_open {
+                format!("{} Log Output ({} lines) - click to collapse", arrow, self.log_lines.len())
+            } else {
+                format!("{} Log Output ({} lines) - click to expand   |   {}", arrow, self.log_lines.len(), last.chars().take(110).collect::<String>())
+            };
+            if ui
+                .add(egui::Label::new(RichText::new(header).strong().size(12.0)).sense(egui::Sense::click()))
+                .on_hover_text("Show / hide the log")
+                .clicked()
+            {
+                self.log_open = !self.log_open;
+            }
+            if !self.log_open {
+                return;
+            }
             ui.add_space(2.0);
 
             let terminal_frame = egui::Frame::canvas(ui.style())
@@ -3471,7 +3673,7 @@ mod tests {
         assert_eq!(dev_app.patch_flags, crate::patcher::ModFlags::standard_coop());
         assert_eq!(dev_app.patch_flags, std_app.patch_flags);
         assert_eq!(dev_app.auto_resync, std_app.auto_resync);
-        // Disk only had dummy vanilla MZ (0/33 patched), so dev mode reports pending changes vs standard_coop
+        // Disk only had dummy vanilla MZ (0/38 patched), so dev mode reports pending changes vs standard_coop
         assert_ne!(dev_app.applied_flags, Some(dev_app.patch_flags));
 
         // Applying custom flags in dev mode preserves selected flags instead of snapping back

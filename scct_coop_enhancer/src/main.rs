@@ -1,7 +1,15 @@
 #![windows_subsystem = "windows"]
 
+mod coop_gamepad_whistle_bytes;
+mod coop_rumble;
+mod coop_subtitles;
+mod nucleus_audio;
+mod nucleus_window_fix;
+mod coop_sound_wait;
+mod coop_speech_wait;
 mod gui;
 mod headless;
+mod input_key_guard;
 mod interactions;
 mod ip;
 mod launcher;
@@ -10,7 +18,10 @@ mod net;
 mod patcher;
 mod quicksave_persistence;
 mod resync;
+mod rng_trace;
+mod stall_report;
 mod stun;
+mod subtitle_map;
 mod trace;
 mod umd;
 mod upk;

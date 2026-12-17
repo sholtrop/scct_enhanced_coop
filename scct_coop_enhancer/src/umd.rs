@@ -167,6 +167,26 @@ fn read_umd_entry_slice(f: &mut File, ent: &UmdEntry) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Reads single files out of `dynamic-pc.umd` by seeking (no full load).
+pub struct UmdReader {
+    file: File,
+    entries: Vec<UmdEntry>,
+    index_by_lower: HashMap<String, usize>,
+}
+
+impl UmdReader {
+    pub fn open(umd_path: &Path) -> Result<Self> {
+        let (file, _footer, entries, index_by_lower) = read_umd_toc_fast(umd_path)?;
+        Ok(Self { file, entries, index_by_lower })
+    }
+
+    /// `path` lower-case with backslashes, e.g. `data\system\localization\p_02_cargoship.int`.
+    pub fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+        let &i = self.index_by_lower.get(path)?;
+        read_umd_entry_slice(&mut self.file, &self.entries[i]).ok()
+    }
+}
+
 /// Fast TOC + seek check of `dynamic-pc.umd` without reading the 583 MB archive into memory.
 pub fn detect_umd_options_fast(umd_path: &Path) -> Option<UmdPatchOptions> {
     let (mut f, _footer, entries, index_by_lower) = read_umd_toc_fast(umd_path).ok()?;

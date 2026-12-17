@@ -894,7 +894,12 @@ impl ResyncCoordinator {
         let Some(ip) = self.peer_ip else {
             return Vec::new();
         };
-        if ip.is_loopback() {
+        // Only a peer on our own address is forced onto the other port. With a loopback
+        // pair (127.0.0.2 <-> 127.0.0.3) both instances bind port A, so try both.
+        let shares_address = self.socket.local_addr().map_or(true, |own| {
+            own.ip().is_unspecified() || own.ip() == ip
+        });
+        if ip.is_loopback() && shares_address {
             let other_port = if self.local_port == RESYNC_UDP_PORT_A {
                 RESYNC_UDP_PORT_B
             } else {
@@ -1963,6 +1968,35 @@ mod tests {
         }
         let err = final_res.unwrap().unwrap_err();
         assert!(err.to_string().contains("CRC32 mismatch"));
+    }
+
+    #[test]
+    fn test_loopback_peer_targets_depend_on_own_address() {
+        let targets = |peer: Ipv4Addr| {
+            let own = Ipv4Addr::new(127, 0, 0, 2);
+            let sock = UdpSocket::bind(SocketAddrV4::new(own, 0)).unwrap();
+            ResyncCoordinator::with_socket(
+                sock,
+                RESYNC_UDP_PORT_A,
+                PeerRole::Host,
+                Some(true),
+                Some(peer),
+                None,
+            )
+            .peer_targets()
+        };
+        let at = |ip, port| SocketAddr::V4(SocketAddrV4::new(ip, port));
+
+        // Built-in loopback pair: each instance has its own address, so both can hold port A.
+        let other = Ipv4Addr::new(127, 0, 0, 3);
+        assert_eq!(
+            targets(other),
+            vec![at(other, RESYNC_UDP_PORT_A), at(other, RESYNC_UDP_PORT_B)]
+        );
+
+        // Shared address: the peer must be on the other port.
+        let same = Ipv4Addr::new(127, 0, 0, 2);
+        assert_eq!(targets(same), vec![at(same, RESYNC_UDP_PORT_B)]);
     }
 
     #[test]

@@ -305,6 +305,8 @@ pub struct LaunchRuntimeOptions {
     pub inject_lan_net_globals: bool,
     pub inject_nat_direct_target: bool,
     pub enable_persistent_quicksave_load: bool,
+    pub enable_coop_subtitles: bool,
+    pub install_nucleus_window_fix: bool,
 }
 
 impl Default for LaunchRuntimeOptions {
@@ -316,6 +318,8 @@ impl Default for LaunchRuntimeOptions {
             inject_lan_net_globals: true,
             inject_nat_direct_target: true,
             enable_persistent_quicksave_load: true,
+            enable_coop_subtitles: true,
+            install_nucleus_window_fix: true,
         }
     }
 }
@@ -812,6 +816,58 @@ impl GameProcess {
         self.resolve_level_info().0
     }
 
+    /// Writes `scct_rng_trace*.txt` next to the desync dump; a failure only skips the file.
+    fn write_rng_trace(
+        &self,
+        dump_path: &Path,
+        summary: Option<&crate::trace::TraceMismatchSummary>,
+        step: i32,
+    ) {
+        if self.trace_buf_va == 0 {
+            return;
+        }
+        let hdr_va = self.trace_buf_va + crate::trace::TRACE_HDR_OFF;
+        let rng_va = self
+            .read_u32(hdr_va + crate::rng_trace::TRACE_HDR_RNG_BUF_OFF)
+            .unwrap_or(0) as usize;
+        if rng_va == 0 {
+            return;
+        }
+        let first = summary
+            .map(|s| s.first_step)
+            .filter(|s| *s >= 0)
+            .unwrap_or(step);
+        let lo = first.saturating_sub(crate::rng_trace::RNG_STEPS_BEFORE_MISMATCH);
+        let records = crate::rng_trace::collect_records(
+            |va, buf| self.read_memory(va, buf),
+            rng_va,
+            lo,
+        );
+        let header = vec![
+            format!(
+                "SCCT CO-OP ENHANCER - RNG CALLER TRACE (Role: {}, PID: {})",
+                self.peer_role.as_str(),
+                self.pid
+            ),
+            format!(
+                "First mismatch step: {} | Records from step {} | Count: {}",
+                first,
+                lo,
+                records.len()
+            ),
+        ];
+        let name = dump_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("scct_desync_dump.txt")
+            .replacen("scct_desync_dump", "scct_rng_trace", 1);
+        let out = dump_path.with_file_name(name);
+        match std::fs::write(&out, crate::rng_trace::format_records(&header, &records)) {
+            Ok(()) => crate::scct_log!("  [RNG TRACE] Wrote {} records to {}", records.len(), out.display()),
+            Err(e) => crate::scct_log!("  [RNG TRACE] Could not write {}: {}", out.display(), e),
+        }
+    }
+
     pub fn dump_desync_state(&mut self, game_root: &Path) -> Result<PathBuf> {
         let (trace_path, dump_path) = self.ensure_session_paths(game_root);
         let trace_summary = self.read_trace_mismatch_summary();
@@ -964,6 +1020,21 @@ impl GameProcess {
             peer_str
         ));
         lines.push(format!("BypassFlagActive:       {}", bypass_active));
+        if self.trace_buf_va != 0 {
+            let counter_va = self
+                .read_u32(
+                    self.trace_buf_va
+                        + crate::trace::TRACE_HDR_OFF
+                        + crate::coop_sound_wait::TRACE_HDR_SKIP_COUNTER_OFF,
+                )
+                .unwrap_or(0) as usize;
+            let skipped = if counter_va != 0 {
+                self.read_u32(counter_va).map(|n| n.to_string()).unwrap_or("?".into())
+            } else {
+                "not installed".into()
+            };
+            lines.push(format!("Coop Sound Waits Skip:  {}", skipped));
+        }
         if let Some(ref err) = self.last_resync_error {
             lines.push(format!("Resync Abort Reason:    {}", err));
         }
@@ -1053,6 +1124,7 @@ impl GameProcess {
 
         let content = lines.join("\n");
         std::fs::write(&dump_path, content)?;
+        self.write_rng_trace(&dump_path, trace_summary.as_ref(), step);
 
         Ok(dump_path)
     }
@@ -1811,8 +1883,44 @@ unsafe fn apply_runtime_patches_to_process(
             );
         }
 
+        let skip_counter_va = crate::coop_sound_wait::install(h_process, write_proc_bytes) as u32;
+        // Co-op conversations / interrogations end by the line's length, not local audio.
+        let _ = crate::coop_speech_wait::install(h_process, write_proc_bytes);
+        // Follows the exe's rumble switch (off: nothing is changed).
+        let _ = crate::coop_rumble::install(h_process, write_proc_bytes);
+        if opts.enable_coop_subtitles {
+            let _ = crate::coop_subtitles::install(h_process, write_proc_bytes);
+        }
+        // Crash fix: ignore key events with a key number above 255 (e.g. from Nucleus).
+        let _ = crate::input_key_guard::install(h_process, write_proc_bytes);
+        if opts.install_nucleus_window_fix {
+            // Nucleus: stop the two windows forcing themselves "always on top" (mission-load deadlock).
+            let _ = crate::nucleus_window_fix::install(h_process, write_proc_bytes);
+        }
+        if trace_buf_va != 0 {
+            write_proc_bytes(
+                h_process,
+                trace_buf_va
+                    + crate::trace::TRACE_HDR_OFF
+                    + crate::coop_sound_wait::TRACE_HDR_SKIP_COUNTER_OFF,
+                &skip_counter_va.to_le_bytes(),
+                false,
+            );
+        }
+
         let _ = FlushInstructionCache(h_process, std::ptr::null(), 0);
         trace_buf_va
+    }
+}
+
+#[cfg(windows)]
+fn sync_prepared_subtitles(enable: bool, game_root: Option<&Path>) {
+    if enable {
+        if let Some(root) = game_root {
+            crate::coop_subtitles::ensure_prepared_from_game(root);
+        }
+    } else {
+        crate::coop_subtitles::clear_prepared();
     }
 }
 
@@ -1831,6 +1939,8 @@ pub fn launch_game(
     use windows_sys::Win32::System::Threading::{
         CREATE_SUSPENDED, CreateProcessA, PROCESS_INFORMATION, ResumeThread, STARTUPINFOA,
     };
+
+    sync_prepared_subtitles(opts.enable_coop_subtitles, Some(game_dir));
 
     let exe_str = CString::new(exe_path.to_string_lossy().as_bytes())?;
     let dir_str = CString::new(game_dir.to_string_lossy().as_bytes())?;
@@ -1965,6 +2075,13 @@ pub fn attach_game(
         );
     }
 
+    let game_root = info
+        .exe_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent());
+    sync_prepared_subtitles(opts.enable_coop_subtitles, game_root);
+
     let mut patch_sites: Vec<(u32, usize)> = Vec::new();
     if info.has_mod_net_caves && opts.inject_nat_direct_target {
         patch_sites.push((crate::net::CAVE_ONLINE_ENABLED_VA, 1));
@@ -1972,6 +2089,16 @@ pub fn attach_game(
         patch_sites.push((crate::net::CAVE_ONLINE_PORT_VA, 2));
         patch_sites.push((crate::net::JOIN_GAME_PORT_VA, 4));
     }
+    patch_sites.push((
+        crate::coop_sound_wait::HOOK_VA,
+        crate::coop_sound_wait::HOOK_ORIG.len(),
+    ));
+    patch_sites.push((crate::coop_rumble::UPDATE_RUMBLE_SLOT_VA, 4));
+    patch_sites.push((crate::coop_speech_wait::HOOK_VA, crate::coop_speech_wait::HOOK_ORIG.len()));
+    if opts.enable_coop_subtitles {
+        patch_sites.push((crate::coop_subtitles::HOOK_VA, crate::coop_subtitles::HOOK_ORIG.len()));
+    }
+    patch_sites.push((crate::input_key_guard::HOOK_VA, crate::input_key_guard::HOOK_ORIG.len()));
     if opts.install_trace_hooks || opts.auto_resync {
         patch_sites.push((
             crate::trace::HOOK_TRACE_RESET_VA,
@@ -1984,6 +2111,14 @@ pub fn attach_game(
         patch_sites.push((
             crate::trace::HOOK_TRACE_SEND_VA,
             crate::trace::HOOK_TRACE_SEND_ORIG.len(),
+        ));
+        patch_sites.push((
+            crate::rng_trace::HOOK_APPRAND_VA,
+            crate::rng_trace::HOOK_APPRAND_ORIG.len(),
+        ));
+        patch_sites.push((
+            crate::rng_trace::HOOK_APPFRAND_VA,
+            crate::rng_trace::HOOK_APPFRAND_ORIG.len(),
         ));
         patch_sites.push((
             crate::trace::HOOK_TRACE_CMP_VA,
@@ -2111,6 +2246,8 @@ pub fn reconfigure_running_game_network(
         monitor_desync_dump: false,
         auto_resync: false,
         enable_persistent_quicksave_load: false,
+        enable_coop_subtitles: false,
+        install_nucleus_window_fix: false,
         inject_lan_net_globals: opts.inject_lan_net_globals,
         inject_nat_direct_target: opts.inject_nat_direct_target,
     };

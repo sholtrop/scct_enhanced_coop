@@ -1349,6 +1349,16 @@ pub unsafe fn install_startup_trace(
             installed += 1;
         }
 
+        if installed > 0 {
+            let rng_va = crate::rng_trace::install_rng_trace(h_process, write_fn) as u32;
+            write_fn(
+                h_process,
+                base_va + TRACE_HDR_OFF + crate::rng_trace::TRACE_HDR_RNG_BUF_OFF,
+                &rng_va.to_le_bytes(),
+                false,
+            );
+        }
+
         let _ = FlushInstructionCache(h_process, std::ptr::null(), 0);
         crate::scct_log!(
             "  [TRACE] Installed {}/{} startup trace hooks (buffer @ 0x{:08X})",
@@ -1361,6 +1371,63 @@ pub unsafe fn install_startup_trace(
         } else {
             base_va
         }
+    }
+}
+
+/// Verifies `hook_orig` at `hook_va`, allocates `alloc_size` bytes (< 4 GiB) in the target process,
+/// writes the page returned by `build_page(base_va)`, and patches a JMP from `hook_va` to `stub_va`.
+/// Returns the allocated base VA, or `0` if skipped or allocation fails.
+#[cfg(windows)]
+pub unsafe fn install_page_trampoline(
+    h_process: windows_sys::Win32::Foundation::HANDLE,
+    write_fn: unsafe fn(windows_sys::Win32::Foundation::HANDLE, usize, &[u8], bool),
+    tag: &str,
+    hook_va: u32,
+    hook_orig: &[u8],
+    alloc_size: usize,
+    build_page: impl FnOnce(u32) -> (Vec<u8>, u32),
+) -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAllocEx,
+    };
+    unsafe {
+        let mut cur = vec![0u8; hook_orig.len()];
+        let mut n = 0usize;
+        if ReadProcessMemory(
+            h_process,
+            hook_va as *const _,
+            cur.as_mut_ptr() as *mut _,
+            cur.len(),
+            &mut n,
+        ) == 0
+            || n != cur.len()
+            || cur.as_slice() != hook_orig
+        {
+            crate::scct_log!("  [{}] Not installed: unexpected bytes {:02X?}", tag, cur);
+            return 0;
+        }
+        let alloc = VirtualAllocEx(
+            h_process,
+            std::ptr::null(),
+            alloc_size,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        );
+        if alloc.is_null() || alloc as usize > u32::MAX as usize {
+            crate::scct_log!("  [{}] Not installed: could not allocate", tag);
+            return 0;
+        }
+        let base = alloc as usize;
+        let (page, stub) = build_page(base as u32);
+        write_fn(h_process, base, &page, false);
+        write_fn(
+            h_process,
+            hook_va as usize,
+            &crate::net::make_jmp(hook_va, stub, hook_orig.len()),
+            true,
+        );
+        base
     }
 }
 
