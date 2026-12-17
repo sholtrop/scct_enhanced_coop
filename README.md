@@ -10,17 +10,21 @@ All features:
 
 - Play online via internet: you and your friend join each other with a 5-character friend code.
 
-- Play all single player levels in coop.
+- Play all single player levels in co-op.
 
 - Fix LAN connectivity. SCCT has an old bug where it can broadcast the wrong IP address. That caused you to be unable to connect even though you were on LAN or a virtual LAN like Hamachi/Zerotier
 
 - Quick saves in coop are now persistent: you can load a quick save made in a previous session even after quitting and restarting the game (both players must launch via `scct_coop_enhancer`; the Host starts the level normally, pauses, and presses 'Quick Load').
 
-- Remote EEV hacking is available in coop
+- Remote EEV hacking is available in co-op
 
 - Alt-tab readiness fix: a player alt-tabbing no longer unreadies you in the coop mission screen.
 
 - ESC menu readiness fix: if you pause the game, both players are 'ready' to resume or quick save by default to save time.
+
+- You can whistle in co-op
+
+- Controller rumble works (ported from [EnhancedSCCT](https://github.com/Joshhhuaaa/EnhancedSCCT)
 
 ## How to use
 
@@ -76,6 +80,10 @@ You can use this mod together with [Nucleus Co-op](https://www.splitscreen.me/) 
 > If you run Nucleus Co-op as Administrator, run `scct_coop_enhancer` as Administrator as well so it has permission to attach to the game processes. If either window was already inside the Coop menu before attaching, back out to the Main Menu and re-enter **Coop -> Enhanced Coop** so the sockets rebind.
 
 ## FAQ
+
+**Q**: Is this compatible with [EnhancedSCCT](https://github.com/Joshhhuaaa/EnhancedSCCT)?
+
+**A**: Not at the moment. I would prefer to merge this mod into EnhancedSCCT and have asked for the author's opinion on this: https://github.com/Joshhhuaaa/EnhancedSCCT/issues/9
 
 **Q**: We get disconnected, what to do about that?
 
